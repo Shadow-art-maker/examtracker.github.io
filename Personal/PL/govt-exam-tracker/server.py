@@ -21,6 +21,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import sys
 import urllib.error
@@ -33,7 +34,30 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_PORT = 8765
+
+
+def parse_port(raw_value: Optional[str], fallback: int = 8765) -> int:
+    try:
+        port = int(str(raw_value or "").strip())
+        if 1 <= port <= 65535:
+            return port
+    except ValueError:
+        pass
+    return fallback
+
+
+DEFAULT_PORT = parse_port(os.environ.get("PORT"), 8765)
+
+# Only serve public frontend files (prevents exposing server.py, .gitconfig, etc. on Render)
+PUBLIC_STATIC_FILES = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/style.css": "style.css",
+    "/app.js": "app.js",
+    "/effects3d.js": "effects3d.js",
+    "/favicon.svg": "favicon.svg",
+}
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -119,7 +143,16 @@ def validate_public_url(raw_url: str) -> str:
     return url
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validates redirect targets so redirects cannot reach internal/metadata IPs."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_html(url: str, timeout: int = 12) -> Tuple[str, str]:
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
     req = urllib.request.Request(
         url,
         headers={
@@ -131,7 +164,7 @@ def fetch_html(url: str, timeout: int = 12) -> Tuple[str, str]:
             "Upgrade-Insecure-Requests": "1",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with opener.open(req, timeout=timeout) as resp:
         final_url = resp.geturl()
         raw = resp.read(2_500_000)  # cap at 2.5 MB
         encoding = (resp.headers.get("Content-Encoding") or "").lower()
@@ -496,7 +529,11 @@ def extract_detail_metadata(html_text: str, page_url: str, fallback_title: str, 
 
 def scan_portal(url: str, max_pages: int = 18) -> Dict:
     valid_url = validate_public_url(url)
-    max_pages = max(1, min(int(max_pages), 35))
+    try:
+        parsed_max = int(max_pages)
+    except (TypeError, ValueError):
+        parsed_max = 18
+    max_pages = max(1, min(parsed_max, 35))
 
     homepage_html, final_url = fetch_html(valid_url, timeout=14)
     parsed_base = urllib.parse.urlparse(final_url)
@@ -647,29 +684,85 @@ def scan_portal(url: str, max_pages: int = 18) -> Dict:
 # ---------------------------------------------------------------------------
 # HTTP Server
 # ---------------------------------------------------------------------------
+class FormTrackServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class FormTrackHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(BASE_DIR), **kwargs)
 
     def end_headers(self):
-        # Prevent stale caching while developing locally
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
 
-    def _send_json(self, payload: Dict, status: int = 200):
+    def _safe_write(self, data: bytes):
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_json(self, payload: Dict, status: int = 200, head_only: bool = False):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if not head_only:
+            self._safe_write(body)
+
+    def _serve_public_path(self, path: str, head_only: bool = False):
+        if path == "/favicon.ico":
+            fav = BASE_DIR / "favicon.ico"
+            if not fav.is_file():
+                self.send_response(204)
+                self.end_headers()
+                return
+            self.path = "/favicon.ico"
+            return super().do_HEAD() if head_only else super().do_GET()
+
+        filename = PUBLIC_STATIC_FILES.get(path)
+        if not filename or not (BASE_DIR / filename).is_file():
+            self._send_json({"error": "Not found"}, status=404, head_only=head_only)
+            return
+
+        self.path = "/" + filename
+        try:
+            if head_only:
+                super().do_HEAD()
+            else:
+                super().do_GET()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_HEAD(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/health":
+            self._send_json(
+                {"ok": True, "service": "FormTrack", "time": dt.datetime.now().isoformat()},
+                head_only=True,
+            )
+            return
+        self._serve_public_path(parsed.path, head_only=True)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/health":
             self._send_json({"ok": True, "service": "FormTrack", "time": dt.datetime.now().isoformat()})
             return
-        super().do_GET()
+        self._serve_public_path(parsed.path, head_only=False)
+
+    def do_OPTIONS(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/api/"):
+            self.send_response(204)
+            self.send_header("Allow", "GET, HEAD, POST, OPTIONS")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -677,7 +770,13 @@ class FormTrackHandler(SimpleHTTPRequestHandler):
             self._send_json({"error": "Endpoint not found"}, status=404)
             return
 
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_length = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_length)
+        except ValueError:
+            self._send_json({"error": "Invalid Content-Length header."}, status=400)
+            return
+
         if length <= 0 or length > 64_000:
             self._send_json({"error": "Invalid request body."}, status=400)
             return
@@ -686,6 +785,10 @@ class FormTrackHandler(SimpleHTTPRequestHandler):
             data = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception:
             self._send_json({"error": "Request body must be valid JSON."}, status=400)
+            return
+
+        if not isinstance(data, dict):
+            self._send_json({"error": "Request JSON must be an object."}, status=400)
             return
 
         url = str(data.get("url", "")).strip()
@@ -707,23 +810,36 @@ class FormTrackHandler(SimpleHTTPRequestHandler):
             self._send_json({"error": f"Unexpected scan error: {exc}"}, status=500)
 
     def log_message(self, fmt, *args):
-        print(f"[FormTrack] {self.address_string()} - {fmt % args}")
+        print(f"[FormTrack] {self.address_string()} - {fmt % args}", flush=True)
 
 
 def main():
     port = DEFAULT_PORT
     if len(sys.argv) > 1 and sys.argv[1].isdigit():
-        port = int(sys.argv[1])
-    elif os.environ.get("PORT", "").isdigit():
-        port = int(os.environ["PORT"])
+        port = parse_port(sys.argv[1], DEFAULT_PORT)
+    host = os.environ.get("HOST", "0.0.0.0").strip() or "0.0.0.0"
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), FormTrackHandler)
-    print(f"FormTrack running at http://localhost:{port}")
-    print("Press Ctrl+C to stop.")
+    server = FormTrackServer((host, port), FormTrackHandler)
+
+    def _shutdown(signum, frame):
+        print(f"\nReceived signal {signum}, shutting down cleanly...", flush=True)
+        sys.exit(0)
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _shutdown)
+            except (ValueError, OSError):
+                pass
+
+    print(f"FormTrack listening on http://{host}:{port} (local: http://localhost:{port})", flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nShutting down...")
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
         server.server_close()
 
 

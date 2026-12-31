@@ -1,0 +1,2 @@
+# FormTrack uses only the Python 3 standard library.
+# This file exists so Render's default `pip install -r requirements.txt` succeeds.
